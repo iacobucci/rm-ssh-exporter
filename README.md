@@ -1,6 +1,6 @@
-# rm2-exporter
+# rm-ssh-exporter
 
-A command-line tool for Linux hosts to export annotated PDFs from a **reMarkable 2** over SSH—without a physical USB-C cable—by leveraging `xochitl`'s internal web server via the same loopback mechanism used by [`ssh-explorer`](../ssh-explorer) and [`webinterface-onboot`](../ssh-explorer/tools/webinterface-onboot).
+A command-line tool for Linux hosts to export annotated PDFs from a **reMarkable 2** over SSH—without a physical USB-C cable—by leveraging `xochitl`'s internal web server via the same loopback mechanism used by [`ssh-explorer`](https://github.com/iacobucci/rm-ssh-explorer) and [`webinterface-onboot`](https://github.com/rM-self-serve/webinterface-onboot).
 
 ---
 
