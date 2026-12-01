@@ -1,0 +1,69 @@
+#compdef rm2-exporter ./rm2-exporter
+
+_rm2_exporter_paths() {
+  local -a paths
+  local cmd="${words[1]}"
+  local host_arg=""
+  local i=2
+  while (( i < CURRENT )); do
+    if [[ "${words[i]}" == "--host" && -n "${words[i+1]}" ]]; then
+      host_arg="--host ${words[i+1]}"
+      break
+    elif [[ "${words[i]}" == --host=* ]]; then
+      host_arg="${words[i]}"
+      break
+    fi
+    (( i++ ))
+  done
+
+  if [[ "$cmd" != */* ]]; then
+    cmd="$(command -v "$cmd" 2>/dev/null || echo "$cmd")"
+  fi
+
+  # Read cached paths (fast) via --complete
+  paths=(${(f)"$("$cmd" ${=host_arg} --complete 2>/dev/null)"})
+  if (( ${#paths[@]} == 0 )); then
+    return 1
+  fi
+
+  _multi_parts -i / paths
+}
+
+_rm2-exporter() {
+  local curcontext="$curcontext" state line
+  typeset -A opt_args
+
+  _arguments -C \
+    '--host[SSH host (default: root@remarkable)]:host:_hosts' \
+    '--refresh[Force refresh of the local xochitl tree cache]' \
+    '(-o --output)'{-o,--output}'[Output PDF file or directory]:output file:_files' \
+    '(-r --recursive)'{-r,--recursive}'[Export all documents in a folder]' \
+    '--timeout[Export HTTP timeout in seconds]:seconds:' \
+    '(-l --long)'{-l,--long}'[Show UUIDs and types with ls]' \
+    '(-h --help)'{-h,--help}'[Show help message]' \
+    '1:command or document:->first' \
+    '2:document or folder:->second'
+
+  case "$state" in
+    first)
+      local -a subcmds
+      subcmds=(
+        'ls:List documents and folders'
+        'export:Export a document or folder'
+        'sync:Refresh local metadata cache over SSH'
+        'status:Check SSH and xochitl loopback web server status'
+      )
+      _describe -t subcommands 'subcommands' subcmds
+      _rm2_exporter_paths
+      ;;
+    second)
+      case "${line[1]}" in
+        ls|export)
+          _rm2_exporter_paths
+          ;;
+      esac
+      ;;
+  esac
+}
+
+compdef _rm2-exporter rm2-exporter ./rm2-exporter

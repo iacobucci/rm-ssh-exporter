@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""rm2-exporter: Export annotated PDFs from reMarkable 2 over SSH using xochitl's loopback web server."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+DEFAULT_HOST = os.environ.get("RM2_HOST", "root@remarkable")
+XOCHITL_DIR = "/home/root/.local/share/remarkable/xochitl"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "rm2-exporter"
+CACHE_TTL_SECONDS = 300
+
+
+class ExporterError(Exception):
+    """Raised when an SSH, xochitl, or export operation fails."""
+
+
+def get_cache_path(host: str) -> Path:
+    """Return cache file path scoped to the target SSH host."""
+    safe_host = "".join(c if c.isalnum() or c in "._-" else "_" for c in host)
+    return CACHE_DIR / f"tree_{safe_host}.json"
+
+
+def run_ssh(host: str, remote_cmd: str, capture_bytes: bool = False, timeout: int = 30) -> subprocess.CompletedProcess:
+    """Execute a command on the reMarkable over SSH."""
+    cmd = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=8",
+        host,
+        remote_cmd,
+    ]
+    try:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=not capture_bytes,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ExporterError(f"SSH command timed out after {timeout}s ({host}).") from exc
+    except FileNotFoundError as exc:
+        raise ExporterError("`ssh` binary not found in PATH.") from exc
+
+
+def fetch_metadata_over_ssh(host: str) -> Dict[str, dict]:
+    """Fetch and parse all non-deleted xochitl .metadata files from the device."""
+    remote_cmd = f"cd {XOCHITL_DIR} && grep -H '' *.metadata"
+    proc = run_ssh(host, remote_cmd, timeout=20)
+    if proc.returncode != 0:
+        err = proc.stderr.strip() if proc.stderr else f"exit code {proc.returncode}"
+        raise ExporterError(f"Failed to read xochitl metadata from {host}: {err}")
+
+    grouped: Dict[str, List[str]] = {}
+    for line in proc.stdout.splitlines():
+        if ".metadata:" not in line:
+            continue
+        fname, content = line.split(".metadata:", 1)
+        grouped.setdefault(fname, []).append(content)
+
+    items: Dict[str, dict] = {}
+    for uuid, lines in grouped.items():
+        try:
+            meta = json.loads("\n".join(lines))
+        except json.JSONDecodeError:
+            continue
+        if meta.get("deleted") is True:
+            continue
+        if meta.get("parent") == "trash":
+            continue
+        items[uuid] = {
+            "uuid": uuid,
+            "name": meta.get("visibleName") or meta.get("VissibleName") or uuid,
+            "parent": meta.get("parent") or "",
+            "type": meta.get("type") or "",
+            "lastModified": meta.get("lastModified") or "0",
+        }
+    return items
+
+
+def build_tree(items: Dict[str, dict]) -> List[dict]:
+    """Build full virtual paths for all folders and documents in xochitl."""
+    path_cache: Dict[str, Optional[str]] = {}
+
+    def resolve_path(uuid: str, visiting: set) -> Optional[str]:
+        if uuid in path_cache:
+            return path_cache[uuid]
+        if uuid in visiting or uuid not in items:
+            return None
+        visiting.add(uuid)
+        item = items[uuid]
+        parent = item["parent"]
+        name = item["name"].replace("/", "_")
+        if not parent:
+            full = name
+        elif parent == "trash":
+            return None
+        else:
+            parent_path = resolve_path(parent, visiting)
+            if parent_path is None:
+                return None
+            full = f"{parent_path}/{name}"
+        path_cache[uuid] = full
+        return full
+
+    entries: List[dict] = []
+    for uuid, item in items.items():
+        full_path = resolve_path(uuid, set())
+        if full_path is None:
+            continue
+        entries.append({
+            "uuid": uuid,
+            "name": item["name"],
+            "path": full_path,
+            "type": item["type"],
+            "is_folder": item["type"] == "CollectionType",
+            "lastModified": item["lastModified"],
+        })
+
+    entries.sort(key=lambda e: (e["path"].lower(), e["uuid"]))
+    return entries
+
+
+def load_tree(host: str, force_refresh: bool = False, max_age: int = CACHE_TTL_SECONDS) -> List[dict]:
+    """Load xochitl tree from local cache, refreshing over SSH when stale or requested."""
+    cache_file = get_cache_path(host)
+    if not force_refresh and cache_file.exists():
+        age = time.time() - cache_file.stat().st_mtime
+        if age <= max_age:
+            try:
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    items = fetch_metadata_over_ssh(host)
+    entries = build_tree(items)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(cache_file)
+    except OSError:
+        pass
+    return entries
+
+
+def resolve_target(entries: List[dict], target: str) -> Tuple[Optional[dict], List[dict]]:
+    """Resolve a path or UUID to an entry; returns (exact_match, candidates)."""
+    clean = target.strip("/")
+    if not clean:
+        return None, []
+
+    for e in entries:
+        if e["uuid"] == clean:
+            return e, [e]
+
+    exact_ci: List[dict] = []
+    for e in entries:
+        if e["path"] == clean:
+            return e, [e]
+        if e["path"].lower() == clean.lower():
+            exact_ci.append(e)
+
+    if len(exact_ci) == 1:
+        return exact_ci[0], exact_ci
+    if exact_ci:
+        return None, exact_ci
+
+    partial = [e for e in entries if clean.lower() in e["path"].lower()]
+    return None, partial
+
+
+def loopback_probe_script() -> str:
+    """Return POSIX sh snippet to ensure loopback IP and find listening xochitl HTTP host."""
+    return r"""
+if command -v ip >/dev/null 2>&1; then
+    if ! ip addr show dev lo 2>/dev/null | grep -q "10.11.99.1"; then
+        ip addr add 10.11.99.1/32 dev lo 2>/dev/null || true
+    fi
+elif command -v ifconfig >/dev/null 2>&1; then
+    if ! ifconfig 2>/dev/null | grep -q "10.11.99.1"; then
+        ifconfig lo:1 10.11.99.1 netmask 255.255.255.255 up 2>/dev/null || true
+    fi
+fi
+
+SERVER_HOST=""
+if [ -r /proc/net/tcp ]; then
+    if grep -qE '01630B0A:0050 [0-9A-Fa-f:]+ 0A' /proc/net/tcp 2>/dev/null; then
+        SERVER_HOST="10.11.99.1"
+    elif grep -qE '0100007F:0050 [0-9A-Fa-f:]+ 0A' /proc/net/tcp 2>/dev/null; then
+        SERVER_HOST="127.0.0.1"
+    elif grep -qE ':0050 [0-9A-Fa-f:]+ 0A' /proc/net/tcp 2>/dev/null; then
+        SERVER_HOST="10.11.99.1"
+    fi
+fi
+"""
+
+
+def check_status(host: str) -> int:
+    """Check SSH connectivity, loopback IP, port 80 listener, and HTTP responsiveness."""
+    print(f"Checking connection to {host}...")
+    script = loopback_probe_script() + r"""
+echo "LOOPBACK_HOST=${SERVER_HOST:-none}"
+if ip addr show dev lo 2>/dev/null | grep -q "10.11.99.1"; then
+    echo "LO_10_11_99_1=yes"
+else
+    echo "LO_10_11_99_1=no"
+fi
+if [ -n "$SERVER_HOST" ]; then
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 5 "http://$SERVER_HOST/documents/" 2>/dev/null || true)
+    [ -z "$HTTP_CODE" ] && HTTP_CODE="000"
+    echo "HTTP_CODE=$HTTP_CODE"
+else
+    echo "HTTP_CODE=000"
+fi
+"""
+    proc = run_ssh(host, script, timeout=15)
+    if proc.returncode != 0:
+        print(f"SSH error: {proc.stderr.strip()}", file=sys.stderr)
+        return 1
+
+    info = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            info[k.strip()] = v.strip()
+
+    print(f"  10.11.99.1 on lo : {info.get('LO_10_11_99_1', 'unknown')}")
+    print(f"  Port 80 listener : {info.get('LOOPBACK_HOST', 'none')}")
+    http_code = info.get("HTTP_CODE", "000")
+    print(f"  HTTP /documents/ : {http_code}")
+
+    if info.get("LOOPBACK_HOST", "none") == "none":
+        print("Warning: xochitl web server is not listening on port 80.", file=sys.stderr)
+        return 1
+    if http_code != "200":
+        print(
+            f"Warning: xochitl web server returned HTTP {http_code} (may be wedged or timed out).\n"
+            "Tip: check `journalctl -u xochitl -n 20` or restart xochitl (`systemctl restart xochitl`).",
+            file=sys.stderr,
+        )
+        return 1
+    print("OK: Loopback web interface is ready for exports.")
+    return 0
+
+
+def export_document_loopback(host: str, entry: dict, output_path: Path, timeout: int = 300) -> None:
+    """Export a single DocumentType entry via xochitl's loopback HTTP download endpoint."""
+    uuid = entry["uuid"]
+    remote_script = loopback_probe_script() + f"""
+if [ -z "$SERVER_HOST" ]; then
+    echo "ERR:NO_LISTENER" >&2
+    exit 10
+fi
+TMP_PDF="/tmp/rm2_export_$$.pdf"
+TMP_HDR="/tmp/rm2_hdr_$$.txt"
+trap 'rm -f "$TMP_PDF" "$TMP_HDR"' EXIT
+HTTP_CODE=$(curl -sS -D "$TMP_HDR" -o "$TMP_PDF" -w "%{{http_code}}" -m {timeout} "http://$SERVER_HOST/download/{uuid}/pdf" 2>"/tmp/rm2_curl_err_$$.txt" || true)
+[ -z "$HTTP_CODE" ] && HTTP_CODE="000"
+CURL_ERR=$(cat "/tmp/rm2_curl_err_$$.txt" 2>/dev/null || true)
+rm -f "/tmp/rm2_curl_err_$$.txt"
+if [ "$HTTP_CODE" != "200" ]; then
+    echo "ERR:HTTP_$HTTP_CODE:$CURL_ERR" >&2
+    exit 11
+fi
+if [ ! -s "$TMP_PDF" ]; then
+    echo "ERR:EMPTY_PDF" >&2
+    exit 12
+fi
+cat "$TMP_PDF"
+"""
+    proc = run_ssh(host, remote_script, capture_bytes=True, timeout=timeout + 15)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        if "ERR:NO_LISTENER" in err:
+            raise ExporterError(
+                "xochitl web server is not listening on port 80 on the reMarkable.\n"
+                "Ensure WebInterfaceEnabled=true and the ssh-explorer loopback/patch is active."
+            )
+        if "ERR:HTTP_408" in err or "ERR:HTTP_000" in err:
+            raise ExporterError(
+                f"xochitl web server timed out ({err}).\n"
+                "xochitl's HttpConnectionHandler may be wedged (check `journalctl -u xochitl -n 20` "
+                "or run `ssh " + host + " systemctl restart xochitl`)."
+            )
+        raise ExporterError(f"Loopback export failed for '{entry['path']}' ({uuid}): {err}")
+
+    data = proc.stdout
+    if not data.startswith(b"%PDF-"):
+        preview = data[:200].decode("utf-8", errors="replace")
+        raise ExporterError(
+            f"Exported response for '{entry['path']}' is not a valid PDF (starts with: {preview!r})."
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = output_path.with_suffix(output_path.suffix + ".part")
+    tmp_out.write_bytes(data)
+    tmp_out.replace(output_path)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    entries = load_tree(args.host, force_refresh=args.refresh)
+    prefix = (args.target or "").strip("/")
+    for e in entries:
+        if prefix and not (e["path"] == prefix or e["path"].startswith(prefix + "/")):
+            continue
+        suffix = "/" if e["is_folder"] else ""
+        if args.long:
+            print(f"{e['uuid']}  {'DIR ' if e['is_folder'] else 'DOC '}  {e['path']}{suffix}")
+        else:
+            print(f"{e['path']}{suffix}")
+    return 0
+
+
+def cmd_complete(args: argparse.Namespace) -> int:
+    """Output completion candidates for zsh (reads cache, refreshes only if missing)."""
+    try:
+        entries = load_tree(args.host, force_refresh=False, max_age=86400)
+    except ExporterError:
+        return 0
+    for e in entries:
+        if e["is_folder"]:
+            print(f"{e['path']}/")
+        else:
+            print(e["path"])
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    entries = load_tree(args.host, force_refresh=args.refresh)
+    exact, candidates = resolve_target(entries, args.target)
+
+    if exact is None:
+        if not candidates:
+            raise ExporterError(f"Document or folder not found: '{args.target}'")
+        lines = "\n".join(f"  - {c['path']}{'/' if c['is_folder'] else ''} ({c['uuid']})" for c in candidates[:15])
+        raise ExporterError(f"Ambiguous or partial match for '{args.target}'. Matches:\n{lines}")
+
+    if exact["is_folder"]:
+        if not args.recursive:
+            raise ExporterError(
+                f"'{exact['path']}' is a folder. Pass -r/--recursive to export all documents inside it."
+            )
+        docs = [
+            e for e in entries
+            if not e["is_folder"] and e["path"].startswith(exact["path"] + "/")
+        ]
+        if not docs:
+            raise ExporterError(f"No documents found inside folder '{exact['path']}'.")
+        base_out = Path(args.output) if args.output else Path.cwd() / exact["name"].replace("/", "_")
+        for doc in docs:
+            rel = doc["path"][len(exact["path"]) + 1:]
+            dest = (base_out / rel).with_suffix(".pdf")
+            print(f"Exporting {doc['path']} -> {dest}")
+            export_document_loopback(args.host, doc, dest, timeout=args.timeout)
+        print(f"Done: exported {len(docs)} document(s) to {base_out}")
+        return 0
+
+    if args.output:
+        out_path = Path(args.output)
+        if out_path.is_dir():
+            safe_name = exact["name"].replace("/", "_")
+            out_path = out_path / (safe_name if safe_name.lower().endswith(".pdf") else f"{safe_name}.pdf")
+    else:
+        safe_name = exact["name"].replace("/", "_")
+        out_path = Path.cwd() / (safe_name if safe_name.lower().endswith(".pdf") else f"{safe_name}.pdf")
+
+    print(f"Exporting '{exact['path']}' ({exact['uuid']}) via {args.host} loopback...")
+    export_document_loopback(args.host, exact, out_path, timeout=args.timeout)
+    size_kb = out_path.stat().st_size / 1024
+    print(f"Saved: {out_path} ({size_kb:.1f} KiB)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rm2-exporter",
+        description="Export annotated PDFs from reMarkable 2 over SSH using xochitl's loopback web server.",
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"SSH host (default: {DEFAULT_HOST})")
+    parser.add_argument("--refresh", action="store_true", help="Force refresh of the local xochitl tree cache")
+    parser.add_argument("-o", "--output", help="Output PDF file or directory")
+    parser.add_argument("-r", "--recursive", action="store_true", help="Export all documents in a folder")
+    parser.add_argument("--timeout", type=int, default=300, help="Export HTTP timeout in seconds (default: 300)")
+    parser.add_argument("-l", "--long", action="store_true", help="Show UUIDs and types with `ls`")
+    parser.add_argument("--complete", action="store_true", help="Internal: print paths for zsh completion")
+    parser.add_argument("command_or_target", nargs="?", help="Subcommand (ls, sync, status) or document path/UUID")
+    parser.add_argument("extra", nargs="?", help="Optional argument for subcommand (e.g. folder path for ls)")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        if args.complete:
+            return cmd_complete(args)
+
+        cmd = args.command_or_target
+        if not cmd:
+            parser.print_help()
+            return 0
+
+        if cmd == "sync":
+            entries = load_tree(args.host, force_refresh=True)
+            print(f"Synced {len(entries)} items from {args.host} into {get_cache_path(args.host)}")
+            return 0
+
+        if cmd == "status":
+            return check_status(args.host)
+
+        if cmd == "ls":
+            args.target = args.extra
+            return cmd_list(args)
+
+        if cmd == "export":
+            if not args.extra:
+                raise ExporterError("Missing document path or UUID after `export`.")
+            args.target = args.extra
+            return cmd_export(args)
+
+        args.target = cmd
+        return cmd_export(args)
+
+    except ExporterError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
